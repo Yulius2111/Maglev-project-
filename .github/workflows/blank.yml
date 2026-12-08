@@ -1,0 +1,273 @@
+name: Build APK from uploaded zip
+
+# Upload a new project .zip to the root of this repository (Add file > Upload files) and this workflow
+# unpacks the newest one, builds the APK (arm64) and publishes it on the "latest-apk" release.
+# Nothing is committed back: the zip is the source of truth, so there are no merge conflicts.
+#
+# Install the APK from: Releases > latest-apk, or Actions > the run > Artifacts.
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - '*.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zip-build
+  cancel-in-progress: true
+
+jobs:
+  extract:
+    name: Unpack the newest zip
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Pick the newest zip in the repository root
+        id: pick
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          best=""; best_t=0
+          for f in *.zip; do
+            t=$(git log -1 --format=%ct -- "$f" 2>/dev/null || echo 0)
+            if [ "${t:-0}" -ge "$best_t" ]; then best="$f"; best_t="${t:-0}"; fi
+          done
+          if [ -z "$best" ]; then echo "::error::No .zip file in the repository root. Upload your project zip first."; exit 1; fi
+          echo "Using: $best"
+          echo "zip=$best" >> "$GITHUB_OUTPUT"
+
+      - name: Unpack and find the project folder
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/unz project
+          mkdir -p /tmp/unz
+          unzip -q "${{ steps.pick.outputs.zip }}" -d /tmp/unz
+          # The project root is the folder that holds package.json and app.json (the zip may wrap it in one folder).
+          root=$(find /tmp/unz -maxdepth 3 -name package.json -not -path '*/node_modules/*' -printf '%h\n' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+          if [ -z "$root" ] || [ ! -f "$root/app.json" ]; then
+            echo "::error::No package.json and app.json found in the zip."; find /tmp/unz -maxdepth 3 | head -40; exit 1
+          fi
+          echo "Project root: $root"
+          mv "$root" project
+          test -d project/native/maglev-core || { echo "::error::native/maglev-core is missing in the zip."; exit 1; }
+          tar -czf project.tgz project
+          ls -lh project.tgz
+
+      - name: Upload the unpacked project
+        uses: actions/upload-artifact@v7
+        with:
+          name: project
+          path: project.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  rust:
+    name: Build native engine (arm64-v8a)
+    needs: extract
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the project
+        uses: actions/download-artifact@v8
+        with:
+          name: project
+
+      - name: Unpack
+        run: tar -xzf project.tgz
+
+      - name: Install the pinned Rust toolchain and Android target
+        working-directory: project/native/maglev-core
+        run: |
+          # Reads rust-toolchain.toml: channel and targets.
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+          rustc --version
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: project/native/maglev-core
+          key: aarch64-linux-android
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: true
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Build release .so
+        working-directory: project/native/maglev-core
+        env:
+          # Android 15 requires 16 KB ELF page alignment.
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          LOCKED=""
+          if [ -f Cargo.lock ]; then LOCKED="--locked"; fi
+          cargo ndk --target aarch64-linux-android --platform 24 build --release $LOCKED
+
+      - name: Size and reality gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          SO="project/native/maglev-core/target/aarch64-linux-android/release/libmaglev_core.so"
+          test -f "$SO" || { echo "FAIL: missing $SO"; exit 1; }
+          ls -l "$SO"
+          SIZE=$(stat -c %s "$SO")
+          if [ "$SIZE" -lt 3000000 ]; then echo "FAIL: $SIZE bytes is below 3000000 (looks like a stub)"; exit 1; fi
+
+      - name: Stage library
+        run: |
+          mkdir -p jniLibs-stage/arm64-v8a
+          cp project/native/maglev-core/target/aarch64-linux-android/release/libmaglev_core.so jniLibs-stage/arm64-v8a/
+
+      - name: Upload jniLibs
+        uses: actions/upload-artifact@v7
+        with:
+          name: jniLibs-arm64-v8a
+          path: jniLibs-stage
+          if-no-files-found: error
+          retention-days: 1
+
+  apk:
+    name: Build APK
+    needs: rust
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      GRADLE_OPTS: "-Xmx4g -Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false -Dorg.gradle.caching=true"
+      # One ABI, installs as com.maglev.pr next to the normal Maglev, signed with the public test key in the project.
+      MAGLEV_ABIS: arm64-v8a
+      MAGLEV_APP_VARIANT: pr
+      MAGLEV_BUILD_LABEL: pr.${{ github.run_number }}
+      MAGLEV_KEYSTORE_PATH: ${{ github.workspace }}/project/android-test-key/maglev-test.jks
+      MAGLEV_KEYSTORE_PASSWORD: maglev-test
+      MAGLEV_KEY_ALIAS: maglev-test
+      MAGLEV_KEY_PASSWORD: maglev-test
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_COMPILERCHECK: "string:ndk-27.1.12297006"
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime,time_macros
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download the project
+        uses: actions/download-artifact@v8
+        with:
+          name: project
+
+      - name: Unpack
+        run: tar -xzf project.tgz
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Setup Gradle (dependency and build cache)
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Accept Android SDK licenses
+        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses 2>/dev/null || true
+
+      - name: Install NDK (retries a corrupt download)
+        run: |
+          NDK="ndk;27.1.12297006"
+          for i in 1 2 3; do
+            yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "$NDK" >/dev/null && break
+            echo "NDK install attempt $i failed, retrying"; rm -rf "$ANDROID_HOME/ndk/27.1.12297006"; sleep 15
+          done
+          test -f "$ANDROID_HOME/ndk/27.1.12297006/source.properties" || { echo "NDK install failed"; exit 1; }
+
+      - name: Restore C++ compile cache (ccache)
+        uses: hendrikmuhs/ccache-action@v1.2.25
+        with:
+          key: zip-build-arm64
+          max-size: 2G
+
+      - name: Download jniLibs
+        uses: actions/download-artifact@v8
+        with:
+          name: jniLibs-arm64-v8a
+          path: project/modules/maglev-engine/android/src/main/jniLibs
+
+      - name: Verify jniLibs layout
+        run: |
+          test -f project/modules/maglev-engine/android/src/main/jniLibs/arm64-v8a/libmaglev_core.so
+          ls -l project/modules/maglev-engine/android/src/main/jniLibs/arm64-v8a/
+
+      - name: Install dependencies
+        working-directory: project
+        run: npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+
+      - name: Fetch the filter lists the APK carries
+        working-directory: project
+        run: node scripts/build-filter-lists.js
+
+      - name: Build the scriptlet and redirect resources the APK carries
+        working-directory: project
+        run: node scripts/build-filter-resources.js
+
+      - name: Prebuild Android project
+        working-directory: project
+        run: npx expo prebuild --platform android --clean
+
+      - name: Build release APK
+        working-directory: project/android
+        run: |
+          chmod +x gradlew
+          bash ../scripts/ci/gradle-retry.sh assembleRelease --stacktrace
+          ccache --show-stats || true
+
+      - name: List and name the APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh project/android/app/build/outputs/apk/release/*.apk
+          mkdir -p dist
+          APK=$(ls project/android/app/build/outputs/apk/release/*arm64-v8a*.apk 2>/dev/null | head -1 || true)
+          [ -n "$APK" ] || APK=$(ls project/android/app/build/outputs/apk/release/*.apk | head -1)
+          cp "$APK" "dist/Maglev-film-run${{ github.run_number }}.apk"
+          ls -lh dist
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: apk
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish on the latest-apk release
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG=latest-apk
+          NOTES="Built from the newest zip by run #${{ github.run_number }} (commit ${GITHUB_SHA::7})."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes "$NOTES"
+            # Keep only the newest APK on the release.
+            for a in $(gh release view "$TAG" --json assets -q '.assets[].name'); do gh release delete-asset "$TAG" "$a" -y || true; done
+          else
+            gh release create "$TAG" --title "Latest APK" --notes "$NOTES" --target "$GITHUB_SHA"
+          fi
+          gh release upload "$TAG" dist/*.apk --clobber
